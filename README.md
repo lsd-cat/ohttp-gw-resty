@@ -26,8 +26,7 @@ apt install ./ohttp-gateway_*_all.deb     # pulls nginx + lua deps; generates th
 Installs the Lua modules on the system path, a server on port 8080
 (`/etc/nginx/conf.d/ohttp-gateway.conf`, a conffile), and the X25519 key
 (`/etc/ohttp/key.hex`, mode 0600). Rotate with `ohttp-keygen /etc/ohttp &&
-systemctl reload nginx`. Endpoints: `GET /ohttp-keys` (RFC 9540 key config),
-`POST /gateway` (`message/ohttp-req` → `message/ohttp-res`).
+systemctl reload nginx`.
 
 ## Configuration
 
