@@ -1,0 +1,71 @@
+name: build-deb
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - name: Install build/test dependencies
+        run: |
+          apt-get -qq update
+          DEBIAN_FRONTEND=noninteractive apt-get -qq install -y \
+            git ca-certificates curl luajit nginx libnginx-mod-http-lua lua-resty-core
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history so git describe sees tags
+
+      - name: Build package (version from git tag)
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          sh build-deb.sh
+
+      - name: RFC 9458 known-answer tests
+        run: luajit tests/test_vectors.lua
+
+      - name: Install package and run end-to-end smoke test
+        run: |
+          apt-get -qq install -y ./ohttp-gateway_*_all.deb
+          nginx
+          sleep 1
+          luajit /usr/share/doc/ohttp-gateway/examples/client.lua \
+            http://127.0.0.1:8080 GET http://127.0.0.1:8080/ohttp-keys "" 1 \
+            | grep -q "inner status: 200"
+          luajit /usr/share/doc/ohttp-gateway/examples/client.lua \
+            http://127.0.0.1:8080 GET http://127.0.0.1:8080/ohttp-keys "" 3 \
+            | grep -q "inner status: 200"
+          echo "end-to-end OK"
+
+      - name: Security regression (bhttp parser fuzz + liveness)
+        run: |
+          # malformed inner messages must reject (400) at parse time, never 5xx
+          out="$(luajit tests/fuzz_bhttp.lua http://127.0.0.1:8080)"
+          echo "$out"
+          echo "$out" | grep -q "INSPECT" && { echo "unexpected 5xx/parse pass"; exit 1; }
+          # worker must still be alive after the fuzz run
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/ohttp-keys)" = 200
+          echo "security regression OK"
+
+      - name: Proxy conformance suite
+        run: |
+          nginx -s stop; sleep 1                       # stop the default (package) server
+          nginx -c "$GITHUB_WORKSPACE/tests/upstream.conf"   # test upstream + proxy gateway
+          sleep 1
+          luajit tests/conformance.lua
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ohttp-gateway-deb
+          path: ohttp-gateway_*_all.deb
+
+      - name: Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ohttp-gateway_*_all.deb
