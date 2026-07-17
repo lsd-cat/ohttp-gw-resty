@@ -1,5 +1,6 @@
--- Oblivious HTTP gateway (RFC 9458) for lua-nginx-module. HPKE base mode,
--- DHKEM(X25519,HKDF-SHA256), HKDF-SHA256, AES-128-GCM + ChaCha20-Poly1305.
+-- Oblivious HTTP gateway for lua-nginx-module: RFC 9458 plus chunked OHTTP
+-- (draft-ietf-ohai-chunked-ohttp). HPKE base mode, DHKEM(X25519,HKDF-SHA256),
+-- HKDF-SHA256, AES-128-GCM + ChaCha20-Poly1305.
 
 local crypto = require "ohttp.crypto"
 local bhttp  = require "ohttp.bhttp"
@@ -60,35 +61,20 @@ end
 local function clean(v) return v ~= "" and #v <= 255 and v:match("[%z\1-\31\127]") == nil end
 local function valid_path(p) return p:sub(1, 1) == "/" and #p <= 8192 and p:match("[%z\1-\32\127]") == nil end
 
--- POST /gateway. Decapsulates, then dispatches the inner request into this
--- vhost's locations via ngx.location.capture(path). The destination is fixed by
--- config (a pinned proxy_pass or a local handler), never derived from the
--- message -- so there is no SSRF surface.
-function _M.handle()
-  if ngx.req.get_method() ~= "POST" then return fail(405, "POST required") end
-  if ngx.req.get_headers()["content-type"] ~= "message/ohttp-req" then
-    return fail(400, "expected message/ohttp-req")
-  end
-
-  ngx.req.read_body()
-  local body = ngx.req.get_body_data()
-  if not body then
-    local fn = ngx.req.get_body_file()
-    if fn then local f = io.open(fn, "rb"); body = f:read("*a"); f:close() end
-  end
-  if not body or #body < 7 + crypto.NENC + 16 then return fail(400, "truncated request") end
-
-  local b = { body:byte(1, 7) }                       -- key_id|kem|kdf|aead
+-- validate the 7-byte encapsulation header (key_id|kem|kdf|aead), return aead id
+local function parse_outer(body)
+  local b = { body:byte(1, 7) }
   if b[1] ~= cfg.key_id then return fail(400, "unknown key id") end
   local kem, kdf, aead = b[2] * 256 + b[3], b[4] * 256 + b[5], b[6] * 256 + b[7]
   if kem ~= KEM or kdf ~= KDF or not crypto.AEADS[aead] then return fail(400, "unsupported hpke suite") end
+  return aead
+end
 
-  local enc = body:sub(8, 7 + crypto.NENC)
-  local info = "message/bhttp request\0" .. body:sub(1, 7)
-  local pt, hctx, err = crypto.hpke_open({ kem_id = kem, kdf_id = kdf, aead_id = aead },
-                                         cfg.priv, enc, info, "", body:sub(8 + crypto.NENC))
-  if not pt then return fail(400, err) end
-
+-- Decode the inner request and dispatch it into this vhost's locations via
+-- ngx.location.capture(path). The destination is fixed by config (a pinned
+-- proxy_pass or a local handler), never derived from the message -- so there
+-- is no SSRF surface. Returns inner status, response fields, response body.
+local function serve_inner(pt)
   local req, derr = bhttp.decode_request(pt)
   if not req then return fail_inner(400, derr) end
   local method = METHODS[req.method]
@@ -141,20 +127,113 @@ function _M.handle()
       end
     end
   end
-  local response = bhttp.encode_response(res.status, fields, res.body or "")
+  return res.status, fields, res.body or ""
+end
 
-  -- RFC 9458 §4.4: response sealed under a secret exported from the request context
+-- response-direction AEAD key schedule (RFC 9458 §4.4 / chunked-ohttp §4.2)
+local function response_keys(hctx, aead, enc, label)
   local a = crypto.AEADS[aead]
-  local secret = crypto.hpke_export(hctx, "message/bhttp response", a.Nk)
-  local response_nonce = crypto.rand(math.max(a.Nk, a.Nn))
+  local nlen = math.max(a.Nk, a.Nn)
+  local secret = crypto.hpke_export(hctx, label, nlen)
+  local response_nonce = crypto.rand(nlen)
   local prk = crypto.hkdf_extract(enc .. response_nonce, secret)
-  local key = crypto.hkdf_expand(prk, "key", a.Nk)
-  local nonce = crypto.hkdf_expand(prk, "nonce", a.Nn)
+  return response_nonce, crypto.hkdf_expand(prk, "key", a.Nk), crypto.hkdf_expand(prk, "nonce", a.Nn)
+end
+
+-- RFC 9458 single-shot encapsulation
+local function handle_std(body)
+  if #body < 7 + crypto.NENC + 16 then return fail(400, "truncated request") end
+  local aead = parse_outer(body)
+  local enc = body:sub(8, 7 + crypto.NENC)
+  local info = "message/bhttp request\0" .. body:sub(1, 7)
+  local pt, hctx, err = crypto.hpke_open({ kem_id = KEM, kdf_id = KDF, aead_id = aead },
+                                         cfg.priv, enc, info, "", body:sub(8 + crypto.NENC))
+  if not pt then return fail(400, err) end
+
+  local status, fields, rbody = serve_inner(pt)
+  local response = bhttp.encode_response(status, fields, rbody)
+
+  local response_nonce, key, nonce = response_keys(hctx, aead, enc, "message/bhttp response")
   local ct2, serr = crypto.aead_seal(aead, key, nonce, "", response)
   if not ct2 then return fail_inner(500, "seal failed: " .. tostring(serr)) end
 
   ngx.header.content_type = "message/ohttp-res"
   ngx.print(response_nonce .. ct2)
+end
+
+local RES_CHUNK = 16384 -- response plaintext bytes sealed per chunked-OHTTP chunk
+
+-- Chunked OHTTP (draft-ietf-ohai-chunked-ohttp): same header, then a series of
+-- varint-length AEAD chunks. A zero length marks the final chunk, which runs
+-- to the end of the message and is sealed with AAD "final" so truncation of
+-- the stream is detectable. The HPKE context sequence number advances with
+-- each open/seal, so chunks decrypt strictly in order.
+local function handle_chunked(body)
+  if #body < 7 + crypto.NENC + 1 + 16 then return fail(400, "truncated request") end
+  local aead = parse_outer(body)
+  local enc = body:sub(8, 7 + crypto.NENC)
+  local info = "message/bhttp chunked request\0" .. body:sub(1, 7)
+  local hctx, err = crypto.hpke_setup_recv({ kem_id = KEM, kdf_id = KDF, aead_id = aead },
+                                           cfg.priv, cfg.pub, enc, info)
+  if not hctx then return fail(400, err) end
+
+  local parts, pos = {}, 8 + crypto.NENC
+  while true do
+    local len, p = bhttp.dec_varint(body, pos)
+    if not len then return fail(400, "truncated chunk header") end
+    local ct, aad
+    if len == 0 then                                  -- final chunk indicator
+      ct, aad = body:sub(p), "final"
+      if #ct < 16 then return fail(400, "truncated final chunk") end
+    else
+      if p + len - 1 > #body then return fail(400, "truncated chunk") end
+      ct, aad, pos = body:sub(p, p + len - 1), "", p + len
+    end
+    local pt, oerr = crypto.hpke_chunk_open(hctx, aad, ct)
+    if not pt then return fail(400, oerr) end
+    parts[#parts + 1] = pt
+    if aad == "final" then break end
+  end
+
+  local status, fields, rbody = serve_inner(table.concat(parts))
+  local response = bhttp.encode_response_indet(status, fields, rbody)
+
+  local response_nonce, key, nonce = response_keys(hctx, aead, enc, "message/bhttp chunked response")
+  local out, ctr, off = { response_nonce }, 0, 1
+  while #response - off + 1 > RES_CHUNK do
+    local c, serr = crypto.aead_seal(aead, key, crypto.nonce_xor(nonce, ctr), "",
+                                     response:sub(off, off + RES_CHUNK - 1))
+    if not c then return fail_inner(500, "seal failed: " .. tostring(serr)) end
+    out[#out + 1] = bhttp.enc_varint(#c) .. c
+    ctr, off = ctr + 1, off + RES_CHUNK
+  end
+  local fin, serr = crypto.aead_seal(aead, key, crypto.nonce_xor(nonce, ctr), "final",
+                                     response:sub(off))
+  if not fin then return fail_inner(500, "seal failed: " .. tostring(serr)) end
+  out[#out + 1] = bhttp.enc_varint(0) .. fin
+
+  ngx.header.content_type = "message/ohttp-chunked-res"
+  ngx.print(table.concat(out))
+end
+
+-- POST /gateway. Dispatches on media type between the RFC 9458 and chunked paths.
+function _M.handle()
+  if ngx.req.get_method() ~= "POST" then return fail(405, "POST required") end
+  local ctype = ngx.req.get_headers()["content-type"]
+  if ctype ~= "message/ohttp-req" and ctype ~= "message/ohttp-chunked-req" then
+    return fail(400, "expected message/ohttp-req or message/ohttp-chunked-req")
+  end
+
+  ngx.req.read_body()
+  local body = ngx.req.get_body_data()
+  if not body then
+    local fn = ngx.req.get_body_file()
+    if fn then local f = io.open(fn, "rb"); body = f:read("*a"); f:close() end
+  end
+  if not body then return fail(400, "truncated request") end
+
+  if ctype == "message/ohttp-req" then return handle_std(body) end
+  return handle_chunked(body)
 end
 
 return _M

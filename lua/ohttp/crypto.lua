@@ -23,8 +23,18 @@ int   OSSL_HPKE_export(void *ctx, unsigned char *secret, size_t secretlen,
                        const unsigned char *label, size_t labellen);
 
 void *EVP_PKEY_new_raw_private_key(int type, void *e, const unsigned char *key, size_t keylen);
+void *EVP_PKEY_new_raw_public_key(int type, void *e, const unsigned char *key, size_t keylen);
 int   EVP_PKEY_get_raw_public_key(const void *pkey, unsigned char *pub, size_t *len);
 void  EVP_PKEY_free(void *pkey);
+
+void *EVP_PKEY_CTX_new(void *pkey, void *e);
+void *EVP_PKEY_CTX_new_id(int id, void *e);
+void  EVP_PKEY_CTX_free(void *ctx);
+int   EVP_PKEY_derive_init(void *ctx);
+int   EVP_PKEY_derive_set_peer(void *ctx, void *peer);
+int   EVP_PKEY_derive(void *ctx, unsigned char *key, size_t *keylen);
+int   EVP_PKEY_keygen_init(void *ctx);
+int   EVP_PKEY_keygen(void *ctx, void **ppkey);
 
 const void *EVP_sha256(void);
 unsigned char *HMAC(const void *evp_md, const void *key, int key_len,
@@ -44,8 +54,17 @@ int EVP_CipherFinal_ex(void *ctx, unsigned char *outm, int *outl);
 int EVP_CIPHER_CTX_ctrl(void *ctx, int type, int arg, void *ptr);
 ]]
 
-local ok, C = pcall(ffi.load, "libcrypto.so.3")
-if not ok then C = ffi.load("crypto") end
+-- "crypto" goes last: on macOS it resolves to Apple's stub, which aborts the
+-- process on load, so the explicit names must win when they exist
+local C
+local names = { "libcrypto.so.3", "/opt/homebrew/lib/libcrypto.3.dylib",
+                "/usr/local/lib/libcrypto.3.dylib", "crypto" }
+if os.getenv("OHTTP_LIBCRYPTO") then table.insert(names, 1, os.getenv("OHTTP_LIBCRYPTO")) end
+for _, name in ipairs(names) do
+  local ok, lib = pcall(ffi.load, name)
+  if ok then C = lib; break end
+end
+assert(C, "libcrypto >= 3.2 not found (set OHTTP_LIBCRYPTO to its path)")
 
 local MODE_BASE, ROLE_SENDER, ROLE_RECEIVER = 0, 0, 1
 local EVP_PKEY_X25519 = 1034
@@ -129,10 +148,17 @@ function _M.hpke_seal(suite_t, pub, info, aad, pt)
   return ffi.string(enc, enclen), ffi.string(ct, tonumber(szp[0])), ctx
 end
 
-function _M.hpke_export(ctx, label, len)
-  local out = ffi.new("unsigned char[?]", len)
-  assert(C.OSSL_HPKE_export(ctx, out, len, label, #label) == 1, "HPKE export failed")
-  return ffi.string(out, len)
+-- chunked OHTTP responses: per-chunk nonce = base nonce XOR big-endian counter
+local bit = require "bit"
+function _M.nonce_xor(nonce, ctr)
+  local b = { nonce:byte(1, #nonce) }
+  local i = #b
+  while ctr > 0 and i >= 1 do
+    b[i] = bit.bxor(b[i], ctr % 256)
+    ctr = math.floor(ctr / 256)
+    i = i - 1
+  end
+  return string.char(unpack(b))
 end
 
 local function hmac_sha256(key, data)
@@ -153,6 +179,115 @@ function _M.hkdf_expand(prk, info, len)
     n = n + 32; i = i + 1
   end
   return table.concat(out):sub(1, len)
+end
+
+-- HPKE key schedule (RFC 9180 §4/§5, base mode) done by hand: chunked OHTTP
+-- seals zero-length chunks (the common empty final chunk), which
+-- OSSL_HPKE_{seal,open} reject as invalid arguments (undocumented; fix pending
+-- upstream as openssl/openssl#31573), so the chunked path derives the AEAD key
+-- itself and drives one AEAD call per chunk. Verified against RFC 9180
+-- Appendix A.1.1 and the chunked-ohttp Appendix A vectors.
+local function i2osp2(v) return string.char(math.floor(v / 256) % 256, v % 256) end
+
+local function labeled_extract(salt, suite_id, label, ikm)
+  return _M.hkdf_extract(salt, "HPKE-v1" .. suite_id .. label .. ikm)
+end
+
+local function labeled_expand(prk, suite_id, label, info, len)
+  return _M.hkdf_expand(prk, i2osp2(len) .. "HPKE-v1" .. suite_id .. label .. info, len)
+end
+
+local function x25519_dh(priv, peer_pub_raw)
+  local peer = C.EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, nil, peer_pub_raw, #peer_pub_raw)
+  if peer == nil then return nil, "bad peer public key" end
+  ffi.gc(peer, C.EVP_PKEY_free)
+  local pctx = C.EVP_PKEY_CTX_new(priv, nil)
+  if pctx == nil then return nil, "EVP_PKEY_CTX_new failed" end
+  ffi.gc(pctx, C.EVP_PKEY_CTX_free)
+  if C.EVP_PKEY_derive_init(pctx) ~= 1 or C.EVP_PKEY_derive_set_peer(pctx, peer) ~= 1 then
+    return nil, "X25519 derive init failed"
+  end
+  local out = ffi.new("unsigned char[32]")
+  szp[0] = 32
+  -- OpenSSL rejects all-zero shared secrets here (low-order peer points)
+  if C.EVP_PKEY_derive(pctx, out, szp) ~= 1 then return nil, "X25519 derive failed" end
+  return ffi.string(out, 32)
+end
+
+local KEM_SUITE_ID = "KEM" .. i2osp2(0x0020)
+
+local function kem_shared_secret(dh, kem_context)
+  local eae_prk = labeled_extract("", KEM_SUITE_ID, "eae_prk", dh)
+  return labeled_expand(eae_prk, KEM_SUITE_ID, "shared_secret", kem_context, 32)
+end
+
+local function key_schedule(suite_t, shared_secret, info)
+  local a = _M.AEADS[suite_t.aead_id]
+  local suite_id = "HPKE" .. i2osp2(suite_t.kem_id) .. i2osp2(suite_t.kdf_id) .. i2osp2(suite_t.aead_id)
+  local ksctx = "\0" .. labeled_extract("", suite_id, "psk_id_hash", "")
+                     .. labeled_extract("", suite_id, "info_hash", info)
+  local secret = labeled_extract(shared_secret, suite_id, "secret", "")
+  return {
+    aead_id    = suite_t.aead_id,
+    key        = labeled_expand(secret, suite_id, "key", ksctx, a.Nk),
+    base_nonce = labeled_expand(secret, suite_id, "base_nonce", ksctx, a.Nn),
+    exp        = labeled_expand(secret, suite_id, "exp", ksctx, 32),
+    suite_id   = suite_id,
+    seq        = 0,
+  }
+end
+
+-- Receiver setup for chunked messages. Takes the EVP private key plus the raw
+-- public key (kem_context = enc || pkRm). Returns a context table.
+function _M.hpke_setup_recv(suite_t, priv, pub, enc, info)
+  if #enc ~= _M.NENC then return nil, "bad enc length" end
+  local dh, err = x25519_dh(priv, enc)
+  if not dh then return nil, err end
+  return key_schedule(suite_t, kem_shared_secret(dh, enc .. pub), info)
+end
+
+-- Sender setup: fresh ephemeral X25519 key; enc is its public key.
+function _M.hpke_setup_send(suite_t, pkR, info)
+  local pctx = C.EVP_PKEY_CTX_new_id(EVP_PKEY_X25519, nil)
+  if pctx == nil then return nil, "EVP_PKEY_CTX_new_id failed" end
+  ffi.gc(pctx, C.EVP_PKEY_CTX_free)
+  if C.EVP_PKEY_keygen_init(pctx) ~= 1 then return nil, "keygen init failed" end
+  local pk = ffi.new("void*[1]")
+  if C.EVP_PKEY_keygen(pctx, pk) ~= 1 then return nil, "X25519 keygen failed" end
+  local eph = ffi.gc(pk[0], C.EVP_PKEY_free)
+  local buf = ffi.new("unsigned char[32]")
+  szp[0] = 32
+  if C.EVP_PKEY_get_raw_public_key(eph, buf, szp) ~= 1 then return nil, "get pub failed" end
+  local enc = ffi.string(buf, 32)
+  local dh, err = x25519_dh(eph, pkR)
+  if not dh then return nil, err end
+  return enc, key_schedule(suite_t, kem_shared_secret(dh, enc .. pkR), info)
+end
+
+-- Seal/open one chunk; the per-context sequence number feeds the nonce, so
+-- chunks are bound to their position in the stream.
+function _M.hpke_chunk_seal(ctx, aad, pt)
+  local ct, err = _M.aead_seal(ctx.aead_id, ctx.key, _M.nonce_xor(ctx.base_nonce, ctx.seq), aad, pt)
+  if not ct then return nil, err end
+  ctx.seq = ctx.seq + 1
+  return ct
+end
+
+function _M.hpke_chunk_open(ctx, aad, ct)
+  local pt, err = _M.aead_open(ctx.aead_id, ctx.key, _M.nonce_xor(ctx.base_nonce, ctx.seq), aad, ct)
+  if not pt then return nil, err end
+  ctx.seq = ctx.seq + 1
+  return pt
+end
+
+-- works on both context kinds: OSSL_HPKE (cdata) and the table contexts above
+function _M.hpke_export(ctx, label, len)
+  if type(ctx) == "table" then
+    return labeled_expand(ctx.exp, ctx.suite_id, "sec", label, len)
+  end
+  local out = ffi.new("unsigned char[?]", len)
+  assert(C.OSSL_HPKE_export(ctx, out, len, label, #label) == 1, "HPKE export failed")
+  return ffi.string(out, len)
 end
 
 local function aead(cipher, key, nonce, aad, input, encrypt, tag)

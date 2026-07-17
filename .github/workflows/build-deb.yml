@@ -26,7 +26,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           sh build-deb.sh
 
-      - name: RFC 9458 known-answer tests
+      - name: Known-answer tests (RFC 9458, RFC 9180, chunked-ohttp)
         run: luajit tests/test_vectors.lua
 
       - name: Install package and run end-to-end smoke test
@@ -39,6 +39,12 @@ jobs:
             | grep -q "inner status: 200"
           luajit /usr/share/doc/ohttp-gateway/examples/client.lua \
             http://127.0.0.1:8080 GET http://127.0.0.1:8080/ohttp-keys "" 3 \
+            | grep -q "inner status: 200"
+          luajit /usr/share/doc/ohttp-gateway/examples/client.lua \
+            http://127.0.0.1:8080 GET http://127.0.0.1:8080/ohttp-keys "" 1 chunked \
+            | grep -q "inner status: 200"
+          luajit /usr/share/doc/ohttp-gateway/examples/client.lua \
+            http://127.0.0.1:8080 GET http://127.0.0.1:8080/ohttp-keys "" 3 chunked \
             | grep -q "inner status: 200"
           echo "end-to-end OK"
 

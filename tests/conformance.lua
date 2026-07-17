@@ -76,5 +76,34 @@ do local _, _, st, ib, fl = A.send(GW, { path = "/gzipped" })
 do local code, ct, st = A.send(DEAD, { path = "/whatever" })
    check("dead upstream graceful", code == 200 or st ~= nil, "code=" .. tostring(code) .. " st=" .. tostring(st)) end
 
+-- chunked OHTTP (draft-ietf-ohai-chunked-ohttp)
+do local code, ct, st, _, fl = A.send_chunked(GW, { method = "GET", path = "/echo?a=1" })
+   check("chunked GET round-trip", code == 200 and ct == "message/ohttp-chunked-res"
+     and st == 200 and field(fl, "x-recv-method")[1] == "GET",
+     "code=" .. tostring(code) .. " ct=" .. tostring(ct) .. " st=" .. tostring(st)) end
+do local _, _, st, ib, fl = A.send_chunked(GW, { method = "POST", path = "/echo", body = "chunked-body",
+     fields = { { "content-type", "application/json" } } }, 1, { indet = true })
+   check("chunked POST, indeterminate bhttp", st == 200 and ib == "chunked-body"
+     and field(fl, "x-recv-ct")[1] == "application/json", "st=" .. tostring(st) .. " body=" .. tostring(ib)) end
+do local _, _, st, ib = A.send_chunked(GW, { method = "POST", path = "/echo", body = string.rep("Q", 200000) })
+   check("chunked large request (200KB)", st == 200 and ib == string.rep("Q", 200000), "len=" .. #(ib or "")) end
+do local _, _, st, ib = A.send_chunked(GW, { path = "/large/200000" })
+   check("chunked large response (multi-chunk)", st == 200 and #(ib or "") == 200000, "len=" .. #(ib or "")) end
+do local _, _, st, ib = A.send_chunked(GW, { path = "/echo" }, 3)
+   check("chunked chacha20poly1305", st == 200, "st=" .. tostring(st)) end
+for _, s in ipairs({ 204, 404 }) do
+  local _, _, st = A.send_chunked(GW, { path = "/status/" .. s })
+  check("chunked status " .. s .. " preserved", st == s, "got " .. tostring(st))
+end
+do local _, _, st, ib = A.send_chunked(GW, { method = "POST", path = "/echo", body = "one-shot" }, 1, { single = true })
+   check("chunked single final chunk only", st == 200 and ib == "one-shot", "st=" .. tostring(st)) end
+do local code, ct, st = A.send_chunked(DEAD, { path = "/whatever" })
+   check("chunked dead upstream graceful", code == 200 or st ~= nil, "code=" .. tostring(code) .. " st=" .. tostring(st)) end
+-- truncation defenses: both must be rejected before any dispatch
+do local code = A.send_chunked(GW, { path = "/echo" }, 1, { bad_final = true })
+   check("chunked wrong final AAD rejected", code == 400, "code=" .. tostring(code)) end
+do local code = A.send_chunked(GW, { path = "/echo" }, 1, { no_final = true })
+   check("chunked missing final chunk rejected", code == 400, "code=" .. tostring(code)) end
+
 io.write(string.format("\n%d passed, %d failed\n", pass, fail))
 os.exit(fail == 0 and 0 or 1)

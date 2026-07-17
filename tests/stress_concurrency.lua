@@ -11,10 +11,14 @@ local n  = tonumber(arg[2]) or 150
 local fails = 0
 for i = 1, n do
   local aead = (i % 2 == 0) and 1 or 3
-  local _, _, ist = A.send(gw, { scheme = "https", authority = "h", path = "/ohttp-keys" }, aead)
+  local raw = { scheme = "https", authority = "h", path = "/ohttp-keys" }
+  local _, _, ist
+  if i % 3 == 0 then _, _, ist = A.send_chunked(gw, raw, aead, { indet = i % 2 == 0 })
+  else _, _, ist = A.send(gw, raw, aead) end
   if ist ~= 200 then
     fails = fails + 1
-    io.write(string.format("FAIL i=%d aead=%d inner=%s\n", i, aead, tostring(ist)))
+    io.write(string.format("FAIL i=%d aead=%d chunked=%s inner=%s\n",
+                           i, aead, tostring(i % 3 == 0), tostring(ist)))
   end
 end
 io.write(string.format("[%s] %d/%d ok, %d failures\n", arg[3] or "?", n - fails, n, fails))
