@@ -12,9 +12,27 @@ is supported on the same `/gateway` endpoint, selected by the
 indeterminate-length Binary HTTP (RFC 9292) framing, so it interoperates with
 streaming clients such as the Rust `ohttp`/`bhttp` crates or any other
 standards-compliant implementation. Verified against the chunked-ohttp
-Appendix A and RFC 9180 Appendix A.1.1 vectors. (The gateway itself buffers:
-chunks are decrypted and re-encrypted correctly, but the inner request is
-dispatched only once complete.)
+Appendix A and RFC 9180 Appendix A.1.1 vectors.
+
+Two dispatch modes, chosen in `init()`:
+
+- **Subrequest mode** (default): the inner request is dispatched into this
+  vhost's own locations via `ngx.location.capture`, which buffers — keep a
+  `client_max_body_size` cap.
+- **Streaming mode** (`init(key, id, {upstream = "http://…"})`): the inner
+  request goes to one pinned upstream over a cosocket. Chunked OHTTP then
+  streams in both directions — each chunk is decrypted/re-encrypted and
+  flushed as it arrives, memory stays O(chunk) regardless of body size, and
+  no size cap is needed (`client_max_body_size 0`; a 64 MB transfer adds
+  ~3.6 MB to worker RSS). The encapsulated request is fully received (nginx
+  spools it to disk) and every chunk — including the `"final"` AAD sentinel —
+  is verified *before* the upstream sees a byte, so truncated or forged
+  streams are never dispatched; the body is then decrypted a second time as
+  it streams out. Responses stream truly incrementally: time-to-first-byte
+  tracks the upstream's, and if the upstream dies mid-response the gateway
+  aborts without a final chunk so clients detect the truncation. RFC 9458
+  (single-seal) messages remain necessarily buffered, bounded by
+  `buffered_max` (default 16 MiB). See `examples/streaming.conf`.
 
 Suites match Cloudflare's privacy gateway: HPKE base mode, DHKEM(X25519,
 HKDF-SHA256), HKDF-SHA256, AES-128-GCM and ChaCha20-Poly1305.
@@ -54,7 +72,8 @@ systemctl reload nginx`.
 The shipped config serves the inner path locally. See
 `/usr/share/doc/ohttp-gateway/examples/`:
 
-- `upstream.conf` — pure forwarder to one pinned upstream
+- `upstream.conf` — pure forwarder to one pinned upstream (subrequest mode)
+- `streaming.conf` — pinned upstream in streaming mode: no size cap, O(chunk) memory
 - `local.conf` — serve the inner path from this nginx (OpenResty as app server)
 - `mixed.conf` — static files + a Lua API + a pinned upstream, routed by path,
   plus a dual-reachable (HTTP + OHTTP) endpoint
@@ -79,7 +98,7 @@ nginx -c "$PWD/tests/upstream.conf" && luajit tests/conformance.lua
 
 | path | purpose |
 |---|---|
-| `lua/ohttp/{crypto,bhttp,gateway}.lua` | HPKE/AEAD FFI, Binary HTTP codec, gateway |
+| `lua/ohttp/{crypto,bhttp,upstream,gateway}.lua` | HPKE/AEAD FFI, Binary HTTP codec, cosocket upstream client, gateway |
 | `pkg/`, `build-deb.sh` | .deb packaging (version from git tags) |
 | `examples/` | deployment configs + standalone `client.lua` |
 | `tests/` | RFC vectors, parser fuzz, concurrency, proxy conformance |

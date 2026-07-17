@@ -99,8 +99,15 @@ function M.send_chunked(gw, raw, aead, opts)
   if opts.single then
     final_pt = inner
   else
-    local cut = math.floor(#inner / 2)
-    for _, piece in ipairs({ inner:sub(1, cut), inner:sub(cut + 1) }) do
+    -- small messages: two halves (exercises multi-chunk); large: 16 KiB chunks
+    local pieces = {}
+    if #inner <= 16384 then
+      local cut = math.floor(#inner / 2)
+      pieces = { inner:sub(1, cut), inner:sub(cut + 1) }
+    else
+      for off = 1, #inner, 16384 do pieces[#pieces + 1] = inner:sub(off, off + 16383) end
+    end
+    for _, piece in ipairs(pieces) do
       local c = assert(crypto.hpke_chunk_seal(hctx, "", piece))
       out[#out + 1] = bhttp.enc_varint(#c) .. c
     end
@@ -113,9 +120,10 @@ function M.send_chunked(gw, raw, aead, opts)
   local f = io.open(fn, "wb"); f:write(table.concat(out)); f:close()
   local res = sh("curl -s -X POST --data-binary @" .. fn ..
     " -H 'content-type: message/ohttp-chunked-req' -o " .. rn_file ..
-    " -w '%{http_code}|%{content_type}' " .. gw .. "/gateway 2>/dev/null")
+    " -w '%{http_code}|%{content_type}|%{time_starttransfer}|%{time_total}' " ..
+    gw .. "/gateway 2>/dev/null")
   os.remove(fn)
-  local code, ctype = res:match("^(%d+)|(.*)$")
+  local code, ctype, ttfb, ttotal = res:match("^(%d+)|([^|]*)|([%d.]+)|([%d.]+)$")
   code = tonumber(code)
   local inner_status, inner_body, inner_fields
   if ctype == "message/ohttp-chunked-res" then
@@ -146,7 +154,8 @@ function M.send_chunked(gw, raw, aead, opts)
   else
     os.remove(rn_file)
   end
-  return code, ctype, inner_status, inner_body, inner_fields
+  return code, ctype, inner_status, inner_body, inner_fields,
+         tonumber(ttfb), tonumber(ttotal)
 end
 
 -- send a fully raw encapsulated request body (bytes after the 7-byte header are

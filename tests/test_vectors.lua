@@ -145,4 +145,35 @@ local dempty = assert(bhttp.decode_response(bhttp.encode_response_indet(204, {},
 assert(dempty.status == 204 and dempty.body == "", "indet empty-body round-trip")
 print("ok: indeterminate-length bhttp round-trips")
 
+-- 6. streaming request parser: same messages, delivered in odd-sized fragments
+local function feed(s, n)
+  local pos = 1
+  return function()
+    if pos > #s then return nil end
+    local piece = s:sub(pos, pos + n - 1); pos = pos + #piece; return piece
+  end
+end
+for _, framing in ipairs({ "known", "indet" }) do
+  local r = { method = "POST", scheme = "https", authority = "example.com",
+              path = "/up?q=2", fields = { { "a", "1" }, { "b", "2" } },
+              body = string.rep("xyz", 5000) }
+  local encoded = framing == "known" and bhttp.encode_request(r) or bhttp.encode_request_indet(r)
+  for _, frag in ipairs({ 1, 7, 4096 }) do
+    local got = {}
+    local head, err = bhttp.parse_request_stream(feed(encoded, frag),
+                        function(s) got[#got + 1] = s end)
+    assert(head, tostring(err) .. " (framing=" .. framing .. " frag=" .. frag .. ")")
+    assert(head.method == "POST" and head.path == "/up?q=2" and #head.fields == 2
+           and head.body_len == #r.body and table.concat(got) == r.body,
+           "stream parse mismatch (framing=" .. framing .. " frag=" .. frag .. ")")
+  end
+end
+-- empty-body / truncated-at-boundary acceptance
+do
+  local head = assert(bhttp.parse_request_stream(feed(bhttp.encode_request_indet{
+    method = "GET", scheme = "https", authority = "h", path = "/" }, 3), function() end))
+  assert(head.body_len == 0, "empty body stream parse")
+end
+print("ok: streaming request parser (both framings, fragment sizes 1/7/4096)")
+
 print("\nALL RFC 9458 + CHUNKED OHTTP APPENDIX A VECTORS PASS")

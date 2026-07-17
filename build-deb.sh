@@ -16,9 +16,10 @@ stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 
 # Lua modules onto the system Lua 5.1 path (shared by lua-nginx and luajit)
-install -D -m644 "$src/lua/ohttp/crypto.lua"  "$stage/usr/share/lua/5.1/ohttp/crypto.lua"
-install -D -m644 "$src/lua/ohttp/bhttp.lua"   "$stage/usr/share/lua/5.1/ohttp/bhttp.lua"
-install -D -m644 "$src/lua/ohttp/gateway.lua" "$stage/usr/share/lua/5.1/ohttp/gateway.lua"
+install -D -m644 "$src/lua/ohttp/crypto.lua"   "$stage/usr/share/lua/5.1/ohttp/crypto.lua"
+install -D -m644 "$src/lua/ohttp/bhttp.lua"    "$stage/usr/share/lua/5.1/ohttp/bhttp.lua"
+install -D -m644 "$src/lua/ohttp/upstream.lua" "$stage/usr/share/lua/5.1/ohttp/upstream.lua"
+install -D -m644 "$src/lua/ohttp/gateway.lua"  "$stage/usr/share/lua/5.1/ohttp/gateway.lua"
 
 # nginx config snippet (conffile)
 install -D -m644 "$src/pkg/conf.d-ohttp-gateway.conf" \

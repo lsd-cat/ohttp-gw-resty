@@ -6,12 +6,13 @@
 local here = arg[0]:gsub("[^/]*$", "")
 package.path = here .. "../lua/?.lua;" .. package.path
 local A = dofile(here .. "harness.lua")
-local gw = arg[1] or "http://127.0.0.1:8080"
-local n  = tonumber(arg[2]) or 150
+local gw   = arg[1] or "http://127.0.0.1:8080"
+local n    = tonumber(arg[2]) or 150
+local path = arg[4] or "/ohttp-keys" -- must exist behind the gateway under test
 local fails = 0
 for i = 1, n do
   local aead = (i % 2 == 0) and 1 or 3
-  local raw = { scheme = "https", authority = "h", path = "/ohttp-keys" }
+  local raw = { scheme = "https", authority = "h", path = path }
   local _, _, ist
   if i % 3 == 0 then _, _, ist = A.send_chunked(gw, raw, aead, { indet = i % 2 == 0 })
   else _, _, ist = A.send(gw, raw, aead) end

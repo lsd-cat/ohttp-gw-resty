@@ -180,6 +180,110 @@ function _M.encode_response_indet(status, fields, body)
       .. enc_fields_indet(fields) .. enc_content_indet(body) .. enc_varint(0)
 end
 
+-- Response head for streamed (indeterminate-length) responses: everything up
+-- to the content section. The caller then emits content chunks
+-- (enc_varint(len)..bytes) as they arrive and closes with RESPONSE_END.
+function _M.encode_response_head_indet(status, fields)
+  return enc_varint(3) .. enc_varint(status) .. enc_fields_indet(fields)
+end
+
+-- content terminator + empty trailer section
+_M.RESPONSE_END = enc_varint(0) .. enc_varint(0)
+
+-- Streaming request parser. next_piece() returns successive plaintext
+-- fragments (nil at end of stream); on_body(bytes) is called with body
+-- content as it is uncovered. Only the head (control data + field section)
+-- is ever buffered, capped at head_max. Returns
+-- {framing, method, scheme, authority, path, fields, body_len} or nil, err.
+function _M.parse_request_stream(next_piece, on_body, head_max)
+  head_max = head_max or 65536
+  local buf, pos, eof, head_used = "", 1, false, 0
+
+  local function need(n)
+    while #buf - pos + 1 < n and not eof do
+      local piece = next_piece()
+      if not piece then eof = true; break end
+      if pos > 1 then buf = buf:sub(pos); pos = 1 end
+      buf = buf .. piece
+    end
+    return #buf - pos + 1 >= n
+  end
+  local function rd_varint()
+    if not need(1) then return nil end
+    local len = 2 ^ floor(byte(buf, pos) / 64)
+    if not need(len) then return nil end
+    local v = byte(buf, pos) % 64
+    for i = 1, len - 1 do v = v * 256 + byte(buf, pos + i) end
+    pos = pos + len; head_used = head_used + len
+    return v
+  end
+  local function rd_str()
+    local n = rd_varint()
+    if not n or head_used + n > head_max or not need(n) then return nil end
+    local s = buf:sub(pos, pos + n - 1)
+    pos = pos + n; head_used = head_used + n
+    return s
+  end
+  local function stream_content(n)
+    while n > 0 do
+      if pos > #buf and not need(1) then return nil end
+      local take = #buf - pos + 1
+      if take > n then take = n end
+      on_body(buf:sub(pos, pos + take - 1))
+      pos = pos + take; n = n - take
+      if pos > #buf then buf, pos = "", 1 end
+    end
+    return true
+  end
+
+  local fr = rd_varint()
+  if fr ~= 0 and fr ~= 2 then return nil, "unsupported bhttp request framing" end
+  local method = rd_str();    if not method then return nil, "bad method" end
+  local scheme = rd_str();    if not scheme then return nil, "bad scheme" end
+  local authority = rd_str(); if not authority then return nil, "bad authority" end
+  local path = rd_str();      if not path then return nil, "bad path" end
+
+  local fields, body_len = {}, 0
+  if fr == 0 then
+    local sect = rd_str()
+    if not sect then return nil, "bad field section" end
+    local p = 1
+    while p <= #sect do
+      local name, value
+      name, p = dec_str(sect, p);  if not name then return nil, "bad field section" end
+      value, p = dec_str(sect, p); if not value then return nil, "bad field section" end
+      fields[#fields + 1] = { name, value }
+    end
+    body_len = rd_varint()
+    if body_len == nil then body_len = 0                -- truncated: empty body
+    elseif not stream_content(body_len) then return nil, "bad content" end
+  else
+    while true do
+      local n = rd_varint()
+      if not n then return nil, "bad field section" end
+      if n == 0 then break end
+      if head_used + n > head_max or not need(n) then return nil, "bad field section" end
+      local name = buf:sub(pos, pos + n - 1)
+      pos = pos + n; head_used = head_used + n
+      local value = rd_str()
+      if not value then return nil, "bad field section" end
+      fields[#fields + 1] = { name, value }
+    end
+    if need(1) then                                     -- absent content = empty
+      while true do
+        local n = rd_varint()
+        if not n then return nil, "bad content" end
+        if n == 0 then break end
+        if not stream_content(n) then return nil, "bad content" end
+        body_len = body_len + n
+      end
+    end
+  end
+  -- ignore optional trailers and padding
+  return { framing = fr, method = method, scheme = scheme, authority = authority,
+           path = path, fields = fields, body_len = body_len }
+end
+
 -- exported for the chunked-OHTTP framing in gateway/clients
 _M.enc_varint, _M.dec_varint = enc_varint, dec_varint
 
