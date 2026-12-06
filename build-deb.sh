@@ -41,17 +41,17 @@ Version: $ver
 Section: httpd
 Priority: optional
 Architecture: all
-Depends: nginx, libnginx-mod-http-lua, lua-resty-core, openssl, libssl3t64 (>= 3.2)
+Depends: nginx, libnginx-mod-http-lua, lua-resty-core, openssl, libssl3t64 (>= 3.5)
 Suggests: luajit
 Installed-Size: $(du -sk "$stage" --exclude=DEBIAN | cut -f1)
 Maintainer: ohttp-gateway <root@localhost>
 Description: Oblivious HTTP gateway (RFC 9458) for nginx
  Minimal OHTTP gateway implemented in Lua for lua-nginx-module, using the
- system OpenSSL HPKE API via LuaJIT FFI. Supports HPKE base mode with
- DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, and AES-128-GCM / ChaCha20-Poly1305
- (the same suites as Cloudflare's privacy gateway). Serves the key
- configuration on /ohttp-keys and the gateway resource on /gateway (port 8080
- by default; edit /etc/nginx/conf.d/ohttp-gateway.conf).
+ system OpenSSL via LuaJIT FFI. Supports HPKE base mode with DHKEM(X25519,
+ HKDF-SHA256) and the post-quantum MLKEM768-X25519 (X-Wing), HKDF-SHA256, and
+ AES-128-GCM / ChaCha20-Poly1305. Serves the key configuration on /ohttp-keys
+ and the gateway resource on /gateway (port 8080 by default; edit
+ /etc/nginx/conf.d/ohttp-gateway.conf).
 EOF
 
 cat > "$stage/DEBIAN/conffiles" <<EOF
@@ -63,6 +63,8 @@ cat > "$stage/DEBIAN/postinst" <<'EOF'
 set -e
 if [ "$1" = "configure" ] && [ ! -s /etc/ohttp/key.hex ]; then
     /usr/sbin/ohttp-keygen /etc/ohttp
+elif [ "$1" = "configure" ] && [ ! -s /etc/ohttp/xwing.hex ]; then
+    umask 077; openssl rand -hex 32 > /etc/ohttp/xwing.hex   # upgrade from a pre-X-Wing install
 fi
 if [ -d /run/systemd/system ] && systemctl is-active --quiet nginx 2>/dev/null; then
     systemctl reload nginx || true

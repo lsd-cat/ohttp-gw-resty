@@ -19,12 +19,22 @@ local function sh(cmd)
   local f = assert(io.popen(cmd, "r")); local o = f:read("*a"); f:close(); return o
 end
 
-function M.fetch_pub(gw)
+-- key id and public key of the first entry for kem (default X25519) in the
+-- gateway's key config list
+function M.fetch_pub(gw, kem)
+  kem = kem or 0x20
   local keys = sh("curl -fsS " .. gw .. "/ohttp-keys 2>/dev/null")
-  if #keys < 36 then error("no key config from " .. gw) end
-  local kc = keys:sub(3, 2 + u16be(keys, 1))
-  return kc:byte(1), kc:sub(4, 35)
+  local pos = 1
+  while pos + 1 <= #keys do
+    local len = u16be(keys, pos)
+    local kc = keys:sub(pos + 2, pos + 1 + len)
+    if u16be(kc, 2) == kem then return kc:byte(1), kc:sub(4, 3 + crypto.KEMS[kem].Npk) end
+    pos = pos + 2 + len
+  end
+  error("no key config for kem " .. kem .. " from " .. gw)
 end
+
+local function header(key_id, kem, aead) return char(key_id, floor(kem / 256), kem % 256, 0, 1, 0, aead) end
 
 -- build a raw inner bhttp request; indet selects indeterminate-length framing
 local function build_inner(raw, indet)
@@ -42,14 +52,14 @@ local function build_inner(raw, indet)
 end
 
 -- raw = {method, scheme, authority, path, fields = {{n,v},...}, body}
--- any field may contain arbitrary bytes. aead defaults to 1.
-function M.send(gw, raw, aead)
-  aead = aead or 1
-  local key_id, pub = M.fetch_pub(gw)
+-- any field may contain arbitrary bytes. aead defaults to 1, kem to X25519.
+function M.send(gw, raw, aead, kem)
+  aead, kem = aead or 1, kem or 0x20
+  local key_id, pub = M.fetch_pub(gw, kem)
   local inner = build_inner(raw)
-  local hdr = char(key_id, 0, 0x20, 0, 1, 0, aead)
+  local hdr = header(key_id, kem, aead)
   local info = "message/bhttp request\0" .. hdr
-  local suite = { kem_id = 0x20, kdf_id = 1, aead_id = aead }
+  local suite = { kem_id = kem, kdf_id = 1, aead_id = aead }
   local enc, ct, hctx = crypto.hpke_seal(suite, pub, info, "", inner)
   assert(enc, ct)
   local fn = os.tmpname()      -- unique per call: safe under concurrent processes
@@ -87,12 +97,14 @@ end
 --   single    whole message in the final chunk (non-streaming client shape)
 --   bad_final seal the final chunk with the wrong AAD (truncation-attack probe)
 --   no_final  omit the final chunk entirely (truncated stream probe)
+--   kem       HPKE KEM id (default X25519)
 function M.send_chunked(gw, raw, aead, opts)
   aead = aead or 1; opts = opts or {}
-  local key_id, pub = M.fetch_pub(gw)
+  local kem = opts.kem or 0x20
+  local key_id, pub = M.fetch_pub(gw, kem)
   local inner = build_inner(raw, opts.indet)
-  local hdr = char(key_id, 0, 0x20, 0, 1, 0, aead)
-  local suite = { kem_id = 0x20, kdf_id = 1, aead_id = aead }
+  local hdr = header(key_id, kem, aead)
+  local suite = { kem_id = kem, kdf_id = 1, aead_id = aead }
   local enc, hctx = crypto.hpke_setup_send(suite, pub, "message/bhttp chunked request\0" .. hdr)
   assert(enc, hctx)
   local out, final_pt = { hdr, enc }, ""
@@ -163,7 +175,7 @@ end
 function M.send_inner_bytes(gw, inner_bytes, aead)
   aead = aead or 1
   local key_id, pub = M.fetch_pub(gw)
-  local hdr = char(key_id, 0, 0x20, 0, 1, 0, aead)
+  local hdr = header(key_id, 0x20, aead)
   local info = "message/bhttp request\0" .. hdr
   local suite = { kem_id = 0x20, kdf_id = 1, aead_id = aead }
   local enc, ct = crypto.hpke_seal(suite, pub, info, "", inner_bytes)

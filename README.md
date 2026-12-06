@@ -1,7 +1,7 @@
 # ohttp-gateway
 
 A minimal Oblivious HTTP gateway ([RFC 9458](https://www.rfc-editor.org/rfc/rfc9458))
-for nginx/OpenResty (lua-nginx-module). HPKE comes from the system OpenSSL (>= 3.2)
+for nginx/OpenResty (lua-nginx-module). HPKE comes from the system OpenSSL (>= 3.5)
 via LuaJIT FFI. Verified against the RFC 9458 Appendix A vectors.
 
 Chunked OHTTP
@@ -34,8 +34,14 @@ Two dispatch modes, chosen in `init()`:
   (single-seal) messages remain necessarily buffered, bounded by
   `buffered_max` (default 16 MiB). See `examples/streaming.conf`.
 
-Suites match Cloudflare's privacy gateway: HPKE base mode, DHKEM(X25519,
-HKDF-SHA256), HKDF-SHA256, AES-128-GCM and ChaCha20-Poly1305.
+Suites: HPKE base mode, HKDF-SHA256, AES-128-GCM and ChaCha20-Poly1305, with
+two KEMs served as two key config entries: the post-quantum MLKEM768-X25519
+(X-Wing, [draft-ietf-hpke-pq](https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/),
+KEM `0x647a`) listed first, and DHKEM(X25519, HKDF-SHA256) (`0x0020`, the suite
+of Cloudflare's privacy gateway) for clients without it. X-Wing is ML-KEM-768
+from OpenSSL >= 3.5 plus X25519, combined per the X-Wing draft and pinned by
+its test vector; its key is a 32-byte seed (`/etc/ohttp/xwing.hex`), passed to
+`init` as `xwing_key` (key id `xwing_key_id`, default `key_id + 1`).
 
 > **Tech debt, drop when OpenSSL lands the fix:** OpenSSL's `OSSL_HPKE_*` API
 > rejects zero-length plaintexts (undocumented), but chunked OHTTP requires
@@ -44,7 +50,8 @@ HKDF-SHA256), HKDF-SHA256, AES-128-GCM and ChaCha20-Poly1305.
 > libcrypto's EVP primitives (~110 lines, pinned by the RFC 9180 A.1.1 KATs).
 > Once [openssl/openssl#31573](https://github.com/openssl/openssl/pull/31573)
 > ships in the OpenSSL versions we target, replace that block with plain
-> `OSSL_HPKE` context calls.
+> `OSSL_HPKE` context calls. The X-Wing suite goes through the same hand-rolled
+> schedule on both paths, since `OSSL_HPKE` knows no post-quantum KEM at all.
 
 ## How it works
 
@@ -63,9 +70,9 @@ apt install ./ohttp-gateway_*_all.deb     # pulls nginx + lua deps; generates th
 ```
 
 Installs the Lua modules on the system path, a server on port 8080
-(`/etc/nginx/conf.d/ohttp-gateway.conf`, a conffile), and the X25519 key
-(`/etc/ohttp/key.hex`, mode 0600). Rotate with `ohttp-keygen /etc/ohttp &&
-systemctl reload nginx`.
+(`/etc/nginx/conf.d/ohttp-gateway.conf`, a conffile), and the keys
+(`/etc/ohttp/key.hex` for X25519, `/etc/ohttp/xwing.hex` for X-Wing, mode
+0600). Rotate with `ohttp-keygen /etc/ohttp && systemctl reload nginx`.
 
 ## Configuration
 
@@ -84,7 +91,7 @@ you already have one.
 ## Test
 
 ```sh
-luajit tests/test_vectors.lua                            # RFC 9458 + 9180 + chunked-ohttp KATs
+luajit tests/test_vectors.lua                            # RFC 9458 + 9180 + chunked-ohttp + X-Wing KATs
 luajit tests/fuzz_bhttp.lua http://127.0.0.1:8080        # parser fuzzing (all reject)
 luajit examples/client.lua http://127.0.0.1:8080 GET http://h/ohttp-keys "" 1
 luajit examples/client.lua http://127.0.0.1:8080 GET http://h/ohttp-keys "" 1 chunked

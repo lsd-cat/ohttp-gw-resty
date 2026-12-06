@@ -104,6 +104,19 @@ local function battery(gw, tag)
      check(T("chunked wrong final AAD rejected"), code == 400, "code=" .. tostring(code)) end
   do local code = A.send_chunked(gw, { path = "/echo" }, 1, { no_final = true })
      check(T("chunked missing final chunk rejected"), code == 400, "code=" .. tostring(code)) end
+
+  -- post-quantum X-Wing key (KEM 0x647a): advertised, and usable on both paths
+  local XW = 0x647a
+  do local _, pub = A.fetch_pub(gw, XW)
+     check(T("x-wing key advertised"), #pub == 1216, "len=" .. #pub) end
+  do local _, _, st, ib = A.send(gw, { method = "POST", path = "/echo", body = "pq" }, 1, XW)
+     check(T("x-wing single-shot round-trip"), st == 200 and ib == "pq", "st=" .. tostring(st) .. " body=" .. tostring(ib)) end
+  do local _, _, st, ib = A.send_chunked(gw, { method = "POST", path = "/echo", body = "pq-chunked" }, 3, { kem = XW, indet = true })
+     check(T("x-wing chunked round-trip (chacha20poly1305)"), st == 200 and ib == "pq-chunked", "st=" .. tostring(st) .. " body=" .. tostring(ib)) end
+  do local _, _, st, ib = A.send_chunked(gw, { method = "POST", path = "/echo", body = string.rep("P", 200000) }, 1, { kem = XW })
+     check(T("x-wing chunked large request (200KB)"), st == 200 and ib == string.rep("P", 200000), "len=" .. #(ib or "")) end
+  do local code = A.send_chunked(gw, { path = "/echo" }, 1, { kem = XW, bad_final = true })
+     check(T("x-wing wrong final AAD rejected"), code == 400, "code=" .. tostring(code)) end
 end
 
 battery(GW, "capture")

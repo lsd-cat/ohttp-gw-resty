@@ -2,6 +2,8 @@
 --   luajit examples/client.lua <gateway_base> <method> <target_url> [body] [aead_id] [chunked]
 -- Pass "chunked" as the 6th argument to use chunked OHTTP
 -- (draft-ietf-ohai-chunked-ohttp) with indeterminate-length bhttp framing.
+-- Uses the first key config entry whose KEM it supports (the gateway lists its
+-- post-quantum key first); OHTTP_KEM=0020 in the environment forces X25519.
 -- Finds the ohttp.* modules from a source checkout (../lua) or a system install.
 package.path = arg[0]:gsub("[^/]*$", "") .. "../lua/?.lua;" .. package.path
 local crypto = require "ohttp.crypto"
@@ -23,18 +25,26 @@ end
 
 local function u16be(s, i) return s:byte(i) * 256 + s:byte(i + 1) end
 
--- 1. fetch and parse key configuration (RFC 9540 / RFC 9458 §3)
+-- 1. fetch and parse the key configuration list (RFC 9540 / RFC 9458 §3)
 local keys = sh("curl -fsS " .. gw .. "/ohttp-keys")
-local cfglen = u16be(keys, 1)
-local kc = keys:sub(3, 2 + cfglen)
-local key_id = kc:byte(1)
-local kem = u16be(kc, 2)
-assert(kem == crypto.KEM_X25519_SHA256, "unexpected KEM")
-local pub = kc:sub(4, 35)
-local symlen = u16be(kc, 36)
-local supported = {}
-for i = 38, 37 + symlen, 4 do supported[u16be(kc, i) .. "/" .. u16be(kc, i + 2)] = true end
-assert(supported["1/" .. aead], "gateway does not advertise kdf=1 aead=" .. aead)
+local want_kem = os.getenv("OHTTP_KEM") and tonumber(os.getenv("OHTTP_KEM"), 16)
+local key_id, kem, pub
+local pos = 1
+while pos + 1 <= #keys do
+  local kc = keys:sub(pos + 2, pos + 1 + u16be(keys, pos))
+  local k = u16be(kc, 2)
+  if crypto.KEMS[k] and (not want_kem or k == want_kem) then
+    key_id, kem, pub = kc:byte(1), k, kc:sub(4, 3 + crypto.KEMS[k].Npk)
+    local symoff = 4 + crypto.KEMS[k].Npk
+    local supported = {}
+    for i = symoff + 2, symoff + 1 + u16be(kc, symoff), 4 do supported[u16be(kc, i) .. "/" .. u16be(kc, i + 2)] = true end
+    assert(supported["1/" .. aead], "gateway does not advertise kdf=1 aead=" .. aead)
+    break
+  end
+  pos = pos + 2 + u16be(keys, pos)
+end
+assert(kem, "no usable key config")
+io.stderr:write(string.format("using key id %d, kem 0x%04x\n", key_id, kem))
 
 -- 2. build + encapsulate the inner request
 local scheme, authority, path = target:match("^(https?)://([^/]+)(/.*)$")
@@ -44,7 +54,7 @@ local inner = {
   fields = { { "user-agent", "ohttp-lua-client" }, { "x-inner", "secret" } },
   body = body,
 }
-local hdr = string.char(key_id, 0, 0x20, 0, 1, 0, aead) -- key_id|kem|kdf|aead
+local hdr = string.char(key_id, math.floor(kem / 256), kem % 256, 0, 1, 0, aead) -- key_id|kem|kdf|aead
 local suite = { kem_id = kem, kdf_id = 1, aead_id = aead }
 local enc, hctx, payload
 if chunked then

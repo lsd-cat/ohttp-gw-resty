@@ -1,6 +1,7 @@
 -- Oblivious HTTP gateway for lua-nginx-module: RFC 9458 plus chunked OHTTP
--- (draft-ietf-ohai-chunked-ohttp). HPKE base mode, DHKEM(X25519,HKDF-SHA256),
--- HKDF-SHA256, AES-128-GCM + ChaCha20-Poly1305.
+-- (draft-ietf-ohai-chunked-ohttp). HPKE base mode, DHKEM(X25519,HKDF-SHA256)
+-- and optionally the post-quantum MLKEM768-X25519 (X-Wing), HKDF-SHA256,
+-- AES-128-GCM + ChaCha20-Poly1305.
 
 local crypto   = require "ohttp.crypto"
 local bhttp    = require "ohttp.bhttp"
@@ -22,22 +23,36 @@ local function u16(v) return string.char(math.floor(v / 256), v % 256) end
 --       buffered_max (cap for anything that must be held whole; default 16 MiB),
 --       head_max (inner request head cap; default 64 KiB),
 --       name (register under a name; handle/keys take the same name, so one
---             nginx can run several differently-configured gateways)
+--             nginx can run several differently-configured gateways),
+--       xwing_key (hex file with a 32-byte seed: also serve a post-quantum
+--             X-Wing key, listed first so clients that can use it do),
+--       xwing_key_id (default key_id + 1)
 local registry = {}
+
+local function read_hex(path)
+  local f = assert(io.open(path, "r"), "cannot open key file " .. path)
+  local hex = f:read("*a"):gsub("%s", ""); f:close()
+  return (hex:gsub("%x%x", function(b) return string.char(tonumber(b, 16)) end))
+end
 
 function _M.init(key_hex_path, key_id, opts)
   opts = opts or {}
-  local cfg = {}
-  local f = assert(io.open(key_hex_path, "r"), "cannot open key file " .. key_hex_path)
-  local hex = f:read("*a"):gsub("%s", ""); f:close()
-  local raw = hex:gsub("%x%x", function(b) return string.char(tonumber(b, 16)) end)
-  cfg.key_id = key_id or 1
-  cfg.priv, cfg.pub = crypto.load_x25519_priv(raw)
+  key_id = key_id or 1
+  local cfg = { keys = {} }
   local syms = {}
   for _, aead in ipairs(AEAD_IDS) do syms[#syms + 1] = u16(KDF) .. u16(aead) end
   local sym = table.concat(syms)
-  local kc = string.char(cfg.key_id) .. u16(KEM) .. cfg.pub .. u16(#sym) .. sym
-  cfg.keys_body = u16(#kc) .. kc -- RFC 9458 list format
+  local entries = {}
+  local function add(id, kem, priv, pub)
+    cfg.keys[id] = { kem = kem, priv = priv, pub = pub }
+    local kc = string.char(id) .. u16(kem) .. pub .. u16(#sym) .. sym
+    entries[#entries + 1] = u16(#kc) .. kc
+  end
+  if opts.xwing_key then
+    add(opts.xwing_key_id or key_id + 1, crypto.KEM_MLKEM768_X25519, crypto.load_xwing_priv(read_hex(opts.xwing_key)))
+  end
+  add(key_id, KEM, crypto.load_x25519_priv(read_hex(key_hex_path)))
+  cfg.keys_body = table.concat(entries) -- RFC 9458 list format
 
   cfg.buf_max = opts.buffered_max or 16 * 1024 * 1024
   cfg.head_max = opts.head_max or 65536
@@ -105,14 +120,16 @@ local function validate_head(head)
   end
 end
 
--- validate the 7-byte encapsulation header (key_id|kem|kdf|aead), return aead id
+-- validate the 7-byte encapsulation header (key_id|kem|kdf|aead): returns the
+-- key it names and the aead id
 local function parse_outer(cfg, hdr)
   local b = { hdr:byte(1, 7) }
   if #b < 7 then return fail(400, "truncated request") end
-  if b[1] ~= cfg.key_id then return fail(400, "unknown key id") end
+  local key = cfg.keys[b[1]]
+  if not key then return fail(400, "unknown key id") end
   local kem, kdf, aead = b[2] * 256 + b[3], b[4] * 256 + b[5], b[6] * 256 + b[7]
-  if kem ~= KEM or kdf ~= KDF or not crypto.AEADS[aead] then return fail(400, "unsupported hpke suite") end
-  return aead
+  if kem ~= key.kem or kdf ~= KDF or not crypto.AEADS[aead] then return fail(400, "unsupported hpke suite") end
+  return key, aead
 end
 
 -- response-direction AEAD key schedule (RFC 9458 §4.4 / chunked-ohttp §4.2)
@@ -157,6 +174,16 @@ local function read_exact(read, n)
     s = s .. more
   end
   return s
+end
+
+-- the header and the encapsulated key, whose size follows the header's KEM
+local function read_outer(cfg, read)
+  local hdr = read_exact(read, 7)
+  if not hdr then return nil end
+  local key, aead = parse_outer(cfg, hdr)
+  local enc = read_exact(read, crypto.KEMS[key.kem].Nenc)
+  if not enc then return nil end
+  return key, aead, hdr, enc
 end
 
 ----------------------------------------------------------------------------
@@ -316,10 +343,8 @@ end
 -- RFC 9458 single-shot encapsulation: the whole message is one AEAD seal, so
 -- both directions are necessarily buffered (bounded by buffered_max)
 local function handle_std(cfg, read, close)
-  local head39 = read_exact(read, 7 + crypto.NENC)
-  if not head39 then close(); return fail(400, "truncated request") end
-  local aead = parse_outer(cfg, head39)
-  local enc = head39:sub(8)
+  local key, aead, hdr, enc = read_outer(cfg, read)
+  if not key then close(); return fail(400, "truncated request") end
   local parts, total = {}, 0
   while true do
     local piece = read(65536)
@@ -332,9 +357,9 @@ local function handle_std(cfg, read, close)
   local ct = table.concat(parts)
   if #ct < 16 then return fail(400, "truncated request") end
 
-  local info = "message/bhttp request\0" .. head39:sub(1, 7)
-  local pt, hctx, err = crypto.hpke_open({ kem_id = KEM, kdf_id = KDF, aead_id = aead },
-                                         cfg.priv, enc, info, "", ct)
+  local info = "message/bhttp request\0" .. hdr
+  local pt, hctx, err = crypto.hpke_open({ kem_id = key.kem, kdf_id = KDF, aead_id = aead },
+                                         key.priv, enc, info, "", ct)
   if not pt then return fail(400, err) end
 
   local req, derr = bhttp.decode_request(pt)
@@ -354,15 +379,13 @@ end
 
 -- read + validate the chunked header, set up the HPKE receive context
 local function chunked_setup(cfg, read)
-  local head39 = read_exact(read, 7 + crypto.NENC)
-  if not head39 then return fail(400, "truncated request") end
-  local aead = parse_outer(cfg, head39)
-  local enc = head39:sub(8)
-  local info = "message/bhttp chunked request\0" .. head39:sub(1, 7)
-  local hctx, err = crypto.hpke_setup_recv({ kem_id = KEM, kdf_id = KDF, aead_id = aead },
-                                           cfg.priv, cfg.pub, enc, info)
+  local key, aead, hdr, enc = read_outer(cfg, read)
+  if not key then return fail(400, "truncated request") end
+  local info = "message/bhttp chunked request\0" .. hdr
+  local hctx, err = crypto.hpke_setup_recv({ kem_id = key.kem, kdf_id = KDF, aead_id = aead },
+                                           key.priv, key.pub, enc, info)
   if not hctx then return fail(400, err) end
-  return hctx, enc, aead, info
+  return hctx, enc, aead, info, key
 end
 
 -- Chunked OHTTP in subrequest mode: bounded buffering (capture cannot stream),
@@ -415,7 +438,7 @@ end
 -- AAD sentinel) before anything is dispatched; pass 2 re-decrypts and streams
 -- the inner body to the upstream. Truncated or forged streams never reach it.
 local function handle_chunked_stream(cfg, read, reset, close)
-  local hctx, enc, aead, info = chunked_setup(cfg, read)
+  local hctx, enc, aead, info, key = chunked_setup(cfg, read)
 
   -- pass 1: verify every chunk, parse the head, measure the body
   local it, src_err = chunk_iter(read, hctx), nil
@@ -440,10 +463,10 @@ local function handle_chunked_stream(cfg, read, reset, close)
 
   -- pass 2: re-decrypt, streaming the inner body straight to the upstream
   reset()
-  local hctx2 = crypto.hpke_setup_recv({ kem_id = KEM, kdf_id = KDF, aead_id = aead },
-                                       cfg.priv, cfg.pub, enc, info)
+  local hctx2 = crypto.hpke_setup_recv({ kem_id = key.kem, kdf_id = KDF, aead_id = aead },
+                                       key.priv, key.pub, enc, info)
   if not hctx2 then close(); return fail_inner(500, "rekey failed") end
-  read_exact(read, 7 + crypto.NENC)
+  read_exact(read, 7 + #enc)
   local it2 = chunk_iter(read, hctx2)
   local gen = coroutine.wrap(function()
     bhttp.parse_request_stream(function() return (it2()) end, coroutine.yield, cfg.head_max)
