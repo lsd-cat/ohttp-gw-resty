@@ -287,7 +287,7 @@ end
 
 -- one-entry OSSL_PARAM list with an octet string; keep the returned buffer alive across the call
 local function octet_param(name, s)
-  local buf = ffi.new("unsigned char[?]", #s, s)
+  local buf = ffi.new("unsigned char[?]", #s + 1, s) -- string init also writes a trailing NUL
   local p = ffi.new("OSSL_PARAM[2]")
   p[0].key, p[0].data_type, p[0].data, p[0].data_size = name, OSSL_PARAM_OCTET_STRING, buf, #s
   return p, buf
